@@ -1,0 +1,124 @@
+name: Build HSK Memo APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - 'hsk-memo.html'
+      - 'icon-only.png'
+      - 'icon-foreground.png'
+      - 'icon-background.png'
+      - '.github/workflows/build.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Capacitor
+        run: |
+          npm init -y
+          npm install --save-exact @capacitor/core@6.2.1 @capacitor/cli@6.2.1 @capacitor/android@6.2.1 @capacitor/assets@3.0.5 @capacitor/haptics@6.0.2 @capacitor-community/text-to-speech@5.0.0 esbuild@0.24.2
+
+      - name: Prepare application
+        run: |
+          mkdir -p www assets
+          cp hsk-memo.html www/index.html
+          cp icon-only.png assets/icon-only.png
+          cp icon-foreground.png assets/icon-foreground.png
+          cp icon-background.png assets/icon-background.png
+
+          cat > plugin-bridge.entry.js <<'EOF'
+          import { Haptics } from '@capacitor/haptics';
+          import { TextToSpeech } from '@capacitor-community/text-to-speech';
+
+          window.__HSK_HAPTICS__ = Haptics;
+          window.__HSK_TTS__ = TextToSpeech;
+          window.dispatchEvent(new Event('hsk-plugins-ready'));
+          EOF
+
+          npx esbuild plugin-bridge.entry.js --bundle --format=iife --platform=browser --outfile=www/plugin-bridge.bundle.js
+
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('www/index.html')
+          s = p.read_text()
+          s = s.replace('</body>', '<script src="plugin-bridge.bundle.js"></script>\n</body>')
+          p.write_text(s)
+          PY
+
+          cat > capacitor.config.json <<'EOF'
+          {
+            "appId": "com.hskmemo.app",
+            "appName": "HSK Memo",
+            "webDir": "www"
+          }
+          EOF
+
+          npx cap add android
+
+      - name: Generate icons
+        run: npx capacitor-assets generate --android
+
+      - name: Configure Android
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('android/app/src/main/AndroidManifest.xml')
+          s = p.read_text()
+          if 'android.permission.VIBRATE' not in s:
+              s = s.replace(
+                  '<application',
+                  '<uses-permission android:name="android.permission.VIBRATE" />\n'
+                  '<queries><intent><action android:name="android.intent.action.TTS_SERVICE" /></intent></queries>\n'
+                  '<application',
+                  1
+              )
+          p.write_text(s)
+          PY
+          npx cap sync android
+
+      - name: Build APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Prepare APK
+        run: cp android/app/build/outputs/apk/debug/app-debug.apk HSK-Memo.apk
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HSK-Memo-APK
+          path: HSK-Memo.apk
+          retention-days: 30
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: HSK Memo build ${{ github.run_number }}
+          files: HSK-Memo.apk
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
